@@ -119,7 +119,7 @@
 
 ## Build & Run (WSL Ubuntu / Linux)
 
-From `/mnt/e/AxiomX-OS/kernel-shell`:
+From `/mnt/e/kernel-shell`:
 
 ```bash
 # Build kernel.bin, bootable GRUB ISO, disk.img, and install /bin/myshell
