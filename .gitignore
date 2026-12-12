@@ -5,6 +5,7 @@ disk.img
 # Build directories and binary outputs
 bin/
 build/
+docs/
 iso/boot/kernel.bin
 *.iso
 
