@@ -149,5 +149,6 @@ int  fs_mkdir(const char *path);
 int  fs_chdir(const char *path);
 int  fs_getcwd(char *buf, size_t max_len);
 int  fs_resolve_path(const char *path, uint32_t *out_inode, uint16_t *out_type);
+void fs_close_all(file_descriptor_t *table);
 
 #endif /* _KERNEL_FS_FS_H */

@@ -2,29 +2,93 @@
 #include "string.h"
 #include "syscall.h"
 
-typedef struct {
+typedef struct uheap_blk {
     size_t   size;
     uint32_t magic;
-} mem_hdr_t;
+    uint32_t is_free;
+    struct uheap_blk *next;
+} __attribute__((aligned(16))) uheap_blk_t;
 
-#define MEM_MAGIC 0xFEED55AA
+#define UHEAP_MAGIC_ALLOC 0xFEED55AAU
+#define UHEAP_MAGIC_FREE  0xDEAD2211U
+
+static uheap_blk_t *uheap_head = NULL;
+static uintptr_t    uheap_lo   = 0;
+static uintptr_t    uheap_hi   = 0;
 
 void *malloc(size_t size) {
     if (size == 0) size = 1;
-    size_t total = size + sizeof(mem_hdr_t);
-    mem_hdr_t *hdr = (mem_hdr_t *)(uintptr_t)sys_call(SYS_MEM_ALLOC, total, 0, 0, 0);
-    if (!hdr) return NULL;
-    hdr->size = size;
-    hdr->magic = MEM_MAGIC;
-    return (void *)(hdr + 1);
+    size = (size + 15ULL) & ~15ULL;
+    if (size < 16) size = 16;
+
+    uheap_blk_t *curr = uheap_head;
+    uheap_blk_t *prev = NULL;
+    while (curr) {
+        if (curr->is_free && curr->size >= size) {
+            if (curr->size >= size + sizeof(uheap_blk_t) + 16) {
+                uheap_blk_t *rem = (uheap_blk_t *)((uint8_t *)(curr + 1) + size);
+                rem->size    = curr->size - size - sizeof(uheap_blk_t);
+                rem->magic   = UHEAP_MAGIC_FREE;
+                rem->is_free = 1;
+                rem->next    = curr->next;
+                curr->size   = size;
+                curr->next   = rem;
+            }
+            curr->is_free = 0;
+            curr->magic   = UHEAP_MAGIC_ALLOC;
+            return (void *)(curr + 1);
+        }
+        prev = curr;
+        curr = curr->next;
+    }
+
+    size_t req = sizeof(uheap_blk_t) + size;
+    int64_t raw = sys_call(SYS_SBRK, (uint64_t)req, 0, 0, 0);
+    if (raw < 0) return NULL;
+
+    uintptr_t addr = (uintptr_t)raw;
+    if (uheap_lo == 0 || addr < uheap_lo) uheap_lo = addr;
+    if (addr + req > uheap_hi) uheap_hi = addr + req;
+
+    uheap_blk_t *blk = (uheap_blk_t *)addr;
+    blk->size    = size;
+    blk->magic   = UHEAP_MAGIC_ALLOC;
+    blk->is_free = 0;
+    blk->next    = NULL;
+
+    if (prev) {
+        prev->next = blk;
+    } else {
+        uheap_head = blk;
+    }
+    return (void *)(blk + 1);
 }
 
 void free(void *ptr) {
     if (!ptr) return;
-    mem_hdr_t *hdr = ((mem_hdr_t *)ptr) - 1;
-    if (hdr->magic == MEM_MAGIC) {
-        hdr->magic = 0;
-        sys_call(SYS_MEM_FREE, (uint64_t)(uintptr_t)hdr, 0, 0, 0);
+    uintptr_t p = (uintptr_t)ptr;
+    if ((p & 0x0FULL) || p < uheap_lo + sizeof(uheap_blk_t) || p >= uheap_hi) {
+        return;
+    }
+
+    uheap_blk_t *hdr = ((uheap_blk_t *)ptr) - 1;
+    if (hdr->magic != UHEAP_MAGIC_ALLOC || hdr->is_free) {
+        return;
+    }
+
+    hdr->magic   = UHEAP_MAGIC_FREE;
+    hdr->is_free = 1;
+
+    /* Coalesce adjacent free blocks in list */
+    uheap_blk_t *curr = uheap_head;
+    while (curr && curr->next) {
+        if (curr->is_free && curr->next->is_free &&
+            (uint8_t *)(curr + 1) + curr->size == (uint8_t *)curr->next) {
+            curr->size += sizeof(uheap_blk_t) + curr->next->size;
+            curr->next  = curr->next->next;
+            continue;
+        }
+        curr = curr->next;
     }
 }
 
@@ -34,8 +98,12 @@ void *realloc(void *ptr, size_t size) {
         free(ptr);
         return NULL;
     }
-    mem_hdr_t *hdr = ((mem_hdr_t *)ptr) - 1;
-    if (hdr->magic != MEM_MAGIC) return NULL;
+    uintptr_t p = (uintptr_t)ptr;
+    if ((p & 0x0FULL) || p < uheap_lo + sizeof(uheap_blk_t) || p >= uheap_hi) {
+        return NULL;
+    }
+    uheap_blk_t *hdr = ((uheap_blk_t *)ptr) - 1;
+    if (hdr->magic != UHEAP_MAGIC_ALLOC || hdr->is_free) return NULL;
 
     void *new_ptr = malloc(size);
     if (!new_ptr) return NULL;

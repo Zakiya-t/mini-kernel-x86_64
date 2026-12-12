@@ -41,6 +41,10 @@ int builtin_alloc(int argc, char **argv, ShellState *state);
 int builtin_free(int argc, char **argv, ShellState *state);
 int builtin_reap(int argc, char **argv, ShellState *state);
 int builtin_memtest(int argc, char **argv, ShellState *state);
+int builtin_schedviz(int argc, char **argv, ShellState *state);
+int builtin_stress(int argc, char **argv, ShellState *state);
+int builtin_switchlog(int argc, char **argv, ShellState *state);
+int builtin_calc(int argc, char **argv, ShellState *state);
 int builtin_exit(int argc, char **argv, ShellState *state);
 
 /* Builtin dispatcher interface */

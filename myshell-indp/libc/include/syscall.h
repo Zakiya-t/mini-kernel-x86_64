@@ -36,10 +36,21 @@
 #define SYS_MKDIR        29
 #define SYS_SEEK         30
 #define SYS_SHUTDOWN     31
+#define SYS_SBRK         32
+#define SYS_SWITCHLOG    33
+
+#define SWITCHLOG_MAX    128
 
 #define SCHED_POLICY_RR       0
 #define SCHED_POLICY_PRIORITY 1
 #define SCHED_POLICY_FCFS     2
+
+#define USER_PROC_UNUSED      0
+#define USER_PROC_EMBRYO      1
+#define USER_PROC_READY       2
+#define USER_PROC_RUNNING     3
+#define USER_PROC_BLOCKED     4
+#define USER_PROC_TERMINATED  5
 
 #define USER_FS_TYPE_UNUSED   0
 #define USER_FS_TYPE_FILE     1
@@ -100,6 +111,15 @@ typedef struct {
     uint32_t total_sectors;
     uint32_t size_mb;
 } user_ata_device_info_t;
+
+typedef struct {
+    uint32_t seq;
+    uint32_t from_pid;
+    uint32_t to_pid;
+    uint64_t tick;
+    char     from[32];
+    char     to[32];
+} user_switch_entry_t;
 
 int64_t sys_call(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
 

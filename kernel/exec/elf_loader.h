@@ -21,8 +21,8 @@
 /* Maximum ELF file size we'll attempt to load (4 MiB) */
 #define ELF_MAX_FILE_SIZE   (4 * 1024 * 1024)
 
-/* Virtual base for user ELF programs (above kernel binary, 16 MiB mark) */
-#define ELF_USER_LOAD_BASE  0x0000000001000000ULL
+/* Virtual base for user ELF programs (1 GiB mark, strictly above 0..1 GiB kernel map) */
+#define ELF_USER_LOAD_BASE  0x0000000040000000ULL
 
 /*
  * elf_load() — Load an ELF64 executable from MiniFS into the calling process.

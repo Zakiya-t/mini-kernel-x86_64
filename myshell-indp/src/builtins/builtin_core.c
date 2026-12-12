@@ -154,9 +154,20 @@ int builtin_mem(int argc, char **argv, ShellState *state)
         printf("Failed to query memory statistics.\n");
         return 1;
     }
+    uint64_t used_ram = (st.total_phys_ram >= st.free_phys_ram) ? (st.total_phys_ram - st.free_phys_ram) : 0;
+    int bars = st.total_phys_ram ? (int)((used_ram * 40ULL) / st.total_phys_ram) : 0;
+    if (bars > 40) bars = 40;
+    uint64_t pct = st.total_phys_ram ? ((used_ram * 100ULL) / st.total_phys_ram) : 0;
+
     printf("\n%sMiniKernel Memory Telemetry:%s\n", COLOR_BOLD, COLOR_RESET);
     printf("  Total Physical RAM : %lu MiB (%lu frames)\n", st.total_phys_ram / (1024 * 1024), st.total_frames);
     printf("  Free Physical RAM  : %lu MiB (%lu frames)\n", st.free_phys_ram / (1024 * 1024), st.free_frames);
+    printf("  RAM Usage          : [");
+    for (int i = 0; i < 40; i++) {
+        if (i < bars) printf("%s#%s", COLOR_BRIGHT_YELLOW, COLOR_RESET);
+        else          printf("%s.%s", COLOR_DIM, COLOR_RESET);
+    }
+    printf("] %lu%%\n", (unsigned long)pct);
     printf("  Kernel Heap Total  : %lu MiB\n", st.heap_total / (1024 * 1024));
     printf("  Kernel Heap Used   : %lu KiB\n", st.heap_used / 1024);
     printf("  Kernel Heap Free   : %lu KiB\n\n", st.heap_free / 1024);
@@ -395,13 +406,13 @@ int builtin_alloc(int argc, char **argv, ShellState *state)
         printf("alloc: size must be > 0\n");
         return 1;
     }
-    int64_t ptr = sys_call(SYS_MEM_ALLOC, (uint64_t)size, 0, 0, 0);
-    if (ptr <= 0) {
-        printf("alloc: kernel memory allocation failed\n");
+    void *ptr = malloc(size);
+    if (!ptr) {
+        printf("alloc: user-space heap allocation failed\n");
         return 1;
     }
-    printf("Allocated %lu bytes in kernel heap at virtual address: 0x%016lx\n",
-           (unsigned long)size, (uint64_t)ptr);
+    printf("Allocated %lu bytes in user-space heap at virtual address: 0x%016lx\n",
+           (unsigned long)size, (uint64_t)(uintptr_t)ptr);
     return 0;
 }
 
@@ -420,10 +431,14 @@ int builtin_free(int argc, char **argv, ShellState *state)
         if (*s >= '0' && *s <= '9') addr |= (*s - '0');
         else if (*s >= 'a' && *s <= 'f') addr |= (*s - 'a' + 10);
         else if (*s >= 'A' && *s <= 'F') addr |= (*s - 'A' + 10);
+        else {
+            printf("free: invalid hex address\n");
+            return 1;
+        }
         s++;
     }
-    int64_t ret = sys_call(SYS_MEM_FREE, addr, 0, 0, 0);
-    printf("Released kernel memory at 0x%016lx (result: %ld)\n", addr, (long)ret);
+    free((void *)(uintptr_t)addr);
+    printf("Released user-space heap block at 0x%016lx\n", addr);
     return 0;
 }
 
@@ -487,6 +502,10 @@ static const BuiltinCommand BUILTINS[] = {
     {"mem",      builtin_mem,      "Display physical RAM & heap metrics",   "mem"},
     {"whoami",   builtin_whoami,   "Display current user identity & CPU ring privilege", "whoami"},
     {"sched",    builtin_sched,    "Inspect or reconfigure CPU scheduler",  "sched [rr|priority|fcfs|quantum|prio]"},
+    {"schedviz", builtin_schedviz, "Visual scheduler queue & time slice",   "schedviz"},
+    {"stress",   builtin_stress,   "Run Ring 3 scheduler stress workers",   "stress [count|prio]"},
+    {"switchlog",builtin_switchlog,"Log and display context switches",     "switchlog [on|off|show]"},
+    {"calc",     builtin_calc,     "Decimal/hex arithmetic & bitwise calc", "calc <a> <op> <b>"},
     {"diskinfo", builtin_diskinfo, "Query ATA hardware drive & MiniFS status", "diskinfo"},
     {"yield",    builtin_yield,    "Voluntarily yield CPU time-slice",      "yield"},
     {"alloc",    builtin_alloc,    "Allocate dynamic kernel memory",        "alloc <bytes>"},

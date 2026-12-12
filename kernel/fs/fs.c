@@ -6,9 +6,21 @@
 #include "process/process.h"
 
 static fs_superblock_t active_sb;
-static file_descriptor_t fd_table[MAX_OPEN_FILES];
+static file_descriptor_t kernel_fd_table[MAX_OPEN_FILES];
 static bool fs_mounted = false;
 static fs_list_telemetry_t last_list_telemetry = {0};
+
+static file_descriptor_t *active_fd_table(void) {
+    process_t *p = process_get_current();
+    return p ? p->fd_table : kernel_fd_table;
+}
+
+void fs_close_all(file_descriptor_t *table) {
+    if (!table) return;
+    for (size_t i = 0; i < MAX_OPEN_FILES; i++) {
+        table[i].used = false;
+    }
+}
 
 void fs_get_last_list_telemetry(fs_list_telemetry_t *out) {
     if (out) {
@@ -258,9 +270,7 @@ int fs_format(void) {
 }
 
 int fs_init(void) {
-    for (size_t i = 0; i < MAX_OPEN_FILES; i++) {
-        fd_table[i].used = false;
-    }
+    fs_close_all(kernel_fd_table);
 
     /* 1. Initialize underlying ATA hard disk driver */
     if (ata_init() != 0) {
@@ -936,10 +946,11 @@ int fs_open(const char *path, int flags) {
         }
     }
 
-    /* Find free slot in file descriptor table (fd 0,1,2 reserved for stdio) */
+    /* Find free slot in calling process's file descriptor table (fd 0,1,2 reserved for stdio) */
+    file_descriptor_t *fdt = active_fd_table();
     int fd = -1;
     for (int i = 3; i < MAX_OPEN_FILES; i++) {
-        if (!fd_table[i].used) {
+        if (!fdt[i].used) {
             fd = i;
             break;
         }
@@ -952,34 +963,39 @@ int fs_open(const char *path, int flags) {
     fs_inode_t inode;
     fs_read_inode(inode_id, &inode);
 
-    if (flags & O_TRUNC) {
+    if ((flags & O_TRUNC) && (flags & O_WRONLY)) {
         /* Truncate file data blocks */
         fs_free_inode_blocks(&inode);
         fs_write_inode(inode_id, &inode);
     }
 
-    fd_table[fd].used     = true;
-    fd_table[fd].inode_id = inode_id;
-    fd_table[fd].offset   = (flags & O_APPEND) ? inode.size : 0;
-    fd_table[fd].flags    = flags;
+    fdt[fd].used     = true;
+    fdt[fd].inode_id = inode_id;
+    fdt[fd].offset   = (flags & O_APPEND) ? inode.size : 0;
+    fdt[fd].flags    = flags;
 
     return fd;
 }
 
 int fs_close(int fd) {
-    if (fd < 3 || fd >= MAX_OPEN_FILES || !fd_table[fd].used) {
+    file_descriptor_t *fdt = active_fd_table();
+    if (fd < 3 || fd >= MAX_OPEN_FILES || !fdt[fd].used) {
         return -1;
     }
-    fd_table[fd].used = false;
+    fdt[fd].used = false;
     return 0;
 }
 
 int fs_read(int fd, void *buf, size_t count) {
-    if (fd < 3 || fd >= MAX_OPEN_FILES || !fd_table[fd].used || !buf) {
+    file_descriptor_t *fdt = active_fd_table();
+    if (fd < 3 || fd >= MAX_OPEN_FILES || !fdt[fd].used || !buf) {
         return -1;
     }
 
-    file_descriptor_t *desc = &fd_table[fd];
+    file_descriptor_t *desc = &fdt[fd];
+    if (!(desc->flags & O_RDONLY)) {
+        return -13; /* -EACCES: FD not opened for reading */
+    }
     fs_inode_t inode;
     if (fs_read_inode(desc->inode_id, &inode) != 0) {
         return -2;
@@ -1029,11 +1045,15 @@ int fs_read(int fd, void *buf, size_t count) {
 }
 
 int fs_write(int fd, const void *buf, size_t count) {
-    if (fd < 3 || fd >= MAX_OPEN_FILES || !fd_table[fd].used || !buf) {
+    file_descriptor_t *fdt = active_fd_table();
+    if (fd < 3 || fd >= MAX_OPEN_FILES || !fdt[fd].used || !buf) {
         return -1;
     }
 
-    file_descriptor_t *desc = &fd_table[fd];
+    file_descriptor_t *desc = &fdt[fd];
+    if (!(desc->flags & O_WRONLY)) {
+        return -13; /* -EACCES: FD not opened for writing */
+    }
     fs_inode_t inode;
     if (fs_read_inode(desc->inode_id, &inode) != 0) {
         return -2;
@@ -1083,11 +1103,12 @@ int fs_write(int fd, const void *buf, size_t count) {
 }
 
 int fs_seek(int fd, int32_t offset, int whence) {
-    if (fd < 3 || fd >= MAX_OPEN_FILES || !fd_table[fd].used) {
+    file_descriptor_t *fdt = active_fd_table();
+    if (fd < 3 || fd >= MAX_OPEN_FILES || !fdt[fd].used) {
         return -1;
     }
 
-    file_descriptor_t *desc = &fd_table[fd];
+    file_descriptor_t *desc = &fdt[fd];
     fs_inode_t inode;
     if (fs_read_inode(desc->inode_id, &inode) != 0) {
         return -2;

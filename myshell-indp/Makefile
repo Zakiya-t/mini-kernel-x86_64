@@ -36,7 +36,8 @@ SHELL_SRCS = src/main.c \
              src/builtins/builtin_sysinfo.c \
              src/builtins/builtin_lscpu.c \
              src/builtins/builtin_top.c \
-             src/builtins/builtin_nano.c
+             src/builtins/builtin_nano.c \
+             src/builtins/builtin_demos.c
 
 CRT0_OBJ = $(BUILD_DIR)/$(CRT0_SRC:.asm=.o)
 LIBC_OBJS = $(patsubst %.c, $(BUILD_DIR)/%.o, $(LIBC_C_SRCS))

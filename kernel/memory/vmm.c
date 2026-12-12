@@ -5,6 +5,7 @@
 #include "string.h"
 
 static uint64_t *kernel_pml4 = NULL;
+static uint64_t *kernel_pdpt = NULL;
 
 uint64_t *vmm_get_kernel_pml4(void) {
     return kernel_pml4;
@@ -12,6 +13,11 @@ uint64_t *vmm_get_kernel_pml4(void) {
 
 int vmm_map_page(uint64_t *pml4, uint64_t virt, uint64_t phys, uint64_t flags) {
     if (!pml4) return -1;
+
+    /* Never allow user-accessible mappings inside the 0..1 GiB kernel identity region */
+    if ((flags & PAGE_USER) && (virt < USER_SPACE_MIN || virt >= USER_SPACE_MAX)) {
+        return -3;
+    }
 
     size_t pml4_i = PML4_INDEX(virt);
     size_t pdpt_i = PDPT_INDEX(virt);
@@ -98,7 +104,7 @@ int vmm_unmap_page(uint64_t *pml4, uint64_t virt) {
     if (!(pdpt[pdpt_i] & PAGE_PRESENT)) return -1;
     uint64_t *pd = (uint64_t *)(pdpt[pdpt_i] & PAGE_ADDR_MASK);
 
-    if (!(pd[pd_i] & PAGE_PRESENT)) return -1;
+    if (!(pd[pd_i] & PAGE_PRESENT) || (pd[pd_i] & PAGE_HUGE)) return -1;
     uint64_t *pt = (uint64_t *)(pd[pd_i] & PAGE_ADDR_MASK);
 
     pt[pt_i] = 0;
@@ -134,8 +140,41 @@ uint64_t vmm_virt_to_phys(uint64_t *pml4, uint64_t virt) {
     return (pt[pt_i] & PAGE_ADDR_MASK) | (virt & 0xFFFULL);
 }
 
+bool vmm_validate_user_range(uint64_t *pml4, uint64_t addr, size_t len, bool write) {
+    if (!pml4 || len == 0) return false;
+    if (addr < USER_SPACE_MIN || addr >= USER_SPACE_MAX) return false;
+    if (len > USER_SPACE_MAX - addr) return false;
+
+    uint64_t start_page = PAGE_ALIGN_DOWN(addr);
+    uint64_t end_page   = PAGE_ALIGN_DOWN(addr + len - 1);
+    uint64_t req_flags  = PAGE_PRESENT | PAGE_USER | (write ? PAGE_WRITABLE : 0);
+
+    for (uint64_t v = start_page; ; v += PAGE_SIZE) {
+        size_t pml4_i = PML4_INDEX(v);
+        size_t pdpt_i = PDPT_INDEX(v);
+        size_t pd_i   = PD_INDEX(v);
+        size_t pt_i   = PT_INDEX(v);
+
+        if ((pml4[pml4_i] & req_flags) != req_flags) return false;
+        uint64_t *pdpt = (uint64_t *)(pml4[pml4_i] & PAGE_ADDR_MASK);
+
+        if ((pdpt[pdpt_i] & req_flags) != req_flags) return false;
+        uint64_t *pd = (uint64_t *)(pdpt[pdpt_i] & PAGE_ADDR_MASK);
+
+        if ((pd[pd_i] & req_flags) != req_flags) return false;
+        if (!(pd[pd_i] & PAGE_HUGE)) {
+            uint64_t *pt = (uint64_t *)(pd[pd_i] & PAGE_ADDR_MASK);
+            if ((pt[pt_i] & req_flags) != req_flags) return false;
+        }
+
+        if (v == end_page) break;
+    }
+
+    return true;
+}
+
 void vmm_switch_address_space(uint64_t *pml4) {
-    if (pml4) {
+    if (pml4 && read_cr3() != (uint64_t)pml4) {
         write_cr3((uint64_t)pml4);
     }
 }
@@ -144,14 +183,25 @@ uint64_t *vmm_create_address_space(void) {
     uint64_t pml4_phys = pmm_alloc_frame();
     if (!pml4_phys) return NULL;
 
+    uint64_t pdpt_phys = pmm_alloc_frame();
+    if (!pdpt_phys) {
+        pmm_free_frame(pml4_phys);
+        return NULL;
+    }
+
     uint64_t *new_pml4 = (uint64_t *)pml4_phys;
+    uint64_t *new_pdpt = (uint64_t *)pdpt_phys;
     memset(new_pml4, 0, PAGE_SIZE);
+    memset(new_pdpt, 0, PAGE_SIZE);
 
-    /* Mirror the kernel's mapping from kernel_pml4 */
-    /* Lower 1 GiB is mapped in entry 0 */
-    new_pml4[0] = kernel_pml4[0];
+    /*
+     * PDPT[0] covers 0..1 GiB (kernel code, data, heap, VGA, page tables).
+     * Keep kernel_pdpt[0] WITHOUT PAGE_USER so Ring 3 cannot touch kernel memory,
+     * while PDPT[1..511] (>= 1 GiB) belong exclusively to this user process.
+     */
+    new_pdpt[0] = kernel_pdpt[0];
+    new_pml4[0] = pdpt_phys | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
 
-    /* Upper half (entries 256..511) reserved for higher-half kernel mapping if used */
     for (size_t i = 256; i < 512; i++) {
         new_pml4[i] = kernel_pml4[i];
     }
@@ -159,10 +209,93 @@ uint64_t *vmm_create_address_space(void) {
     return new_pml4;
 }
 
+uint64_t *vmm_clone_address_space(uint64_t *src_pml4) {
+    if (!src_pml4) return NULL;
+
+    uint64_t *dst_pml4 = vmm_create_address_space();
+    if (!dst_pml4) return NULL;
+
+    for (size_t pml4_i = 0; pml4_i < 256; pml4_i++) {
+        if (!(src_pml4[pml4_i] & PAGE_PRESENT) || !(src_pml4[pml4_i] & PAGE_USER)) {
+            continue;
+        }
+        uint64_t *src_pdpt = (uint64_t *)(src_pml4[pml4_i] & PAGE_ADDR_MASK);
+        size_t pdpt_start = (pml4_i == 0) ? 1 : 0; /* Never clone 0..1 GiB kernel PDPT[0] */
+
+        for (size_t pdpt_i = pdpt_start; pdpt_i < 512; pdpt_i++) {
+            if (!(src_pdpt[pdpt_i] & PAGE_PRESENT) || !(src_pdpt[pdpt_i] & PAGE_USER)) {
+                continue;
+            }
+            uint64_t *src_pd = (uint64_t *)(src_pdpt[pdpt_i] & PAGE_ADDR_MASK);
+
+            for (size_t pd_i = 0; pd_i < 512; pd_i++) {
+                if (!(src_pd[pd_i] & PAGE_PRESENT) || !(src_pd[pd_i] & PAGE_USER) || (src_pd[pd_i] & PAGE_HUGE)) {
+                    continue;
+                }
+                uint64_t *src_pt = (uint64_t *)(src_pd[pd_i] & PAGE_ADDR_MASK);
+
+                for (size_t pt_i = 0; pt_i < 512; pt_i++) {
+                    uint64_t pte = src_pt[pt_i];
+                    if (!(pte & PAGE_PRESENT) || !(pte & PAGE_USER)) {
+                        continue;
+                    }
+
+                    uint64_t virt = ((uint64_t)pml4_i << 39) |
+                                    ((uint64_t)pdpt_i << 30) |
+                                    ((uint64_t)pd_i   << 21) |
+                                    ((uint64_t)pt_i   << 12);
+                    uint64_t src_phys = pte & PAGE_ADDR_MASK;
+                    uint64_t new_phys = pmm_alloc_frame();
+                    if (!new_phys) {
+                        vmm_destroy_address_space(dst_pml4);
+                        return NULL;
+                    }
+
+                    memcpy((void *)new_phys, (const void *)src_phys, PAGE_SIZE);
+                    uint64_t leaf_flags = pte & (PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER |
+                                                 PAGE_WRITETHROUGH | PAGE_CACHE_DISABLE | PAGE_NX);
+                    if (vmm_map_page(dst_pml4, virt, new_phys, leaf_flags) != 0) {
+                        pmm_free_frame(new_phys);
+                        vmm_destroy_address_space(dst_pml4);
+                        return NULL;
+                    }
+                }
+            }
+        }
+    }
+
+    return dst_pml4;
+}
+
 void vmm_destroy_address_space(uint64_t *pml4) {
     if (!pml4 || pml4 == kernel_pml4) return;
 
-    /* Free user-space PML4 frame (user tables will be cleaned up on process exit) */
+    for (size_t pml4_i = 0; pml4_i < 256; pml4_i++) {
+        if (!(pml4[pml4_i] & PAGE_PRESENT)) continue;
+        uint64_t *pdpt = (uint64_t *)(pml4[pml4_i] & PAGE_ADDR_MASK);
+        size_t pdpt_start = (pml4_i == 0) ? 1 : 0; /* Preserve shared kernel_pdpt[0] */
+
+        for (size_t pdpt_i = pdpt_start; pdpt_i < 512; pdpt_i++) {
+            if (!(pdpt[pdpt_i] & PAGE_PRESENT)) continue;
+            uint64_t *pd = (uint64_t *)(pdpt[pdpt_i] & PAGE_ADDR_MASK);
+
+            for (size_t pd_i = 0; pd_i < 512; pd_i++) {
+                if (!(pd[pd_i] & PAGE_PRESENT)) continue;
+                if (!(pd[pd_i] & PAGE_HUGE)) {
+                    uint64_t *pt = (uint64_t *)(pd[pd_i] & PAGE_ADDR_MASK);
+                    for (size_t pt_i = 0; pt_i < 512; pt_i++) {
+                        if ((pt[pt_i] & PAGE_PRESENT) && (pt[pt_i] & PAGE_USER)) {
+                            pmm_free_frame(pt[pt_i] & PAGE_ADDR_MASK);
+                        }
+                    }
+                    pmm_free_frame((uint64_t)pt);
+                }
+            }
+            pmm_free_frame((uint64_t)pd);
+        }
+        pmm_free_frame((uint64_t)pdpt);
+    }
+
     pmm_free_frame((uint64_t)pml4);
 }
 
@@ -174,28 +307,25 @@ void vmm_init(void) {
 
     /*
      * Identity-map the first 1 GiB of physical memory using 2 MiB huge pages
-     * to preserve seamless access to all physical RAM, kernel code,
-     * serial ports, VGA memory (0xB8000), and devices.
+     * as SUPERVISOR-ONLY (NO PAGE_USER) so Ring 3 cannot read or corrupt kernel RAM.
      */
     uint64_t pdpt_frame = pmm_alloc_frame();
-    uint64_t *pdpt = (uint64_t *)pdpt_frame;
-    memset(pdpt, 0, PAGE_SIZE);
-    kernel_pml4[0] = pdpt_frame | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    kernel_pdpt = (uint64_t *)pdpt_frame;
+    memset(kernel_pdpt, 0, PAGE_SIZE);
+    kernel_pml4[0] = pdpt_frame | PAGE_PRESENT | PAGE_WRITABLE;
 
     uint64_t pd_frame = pmm_alloc_frame();
     uint64_t *pd = (uint64_t *)pd_frame;
     memset(pd, 0, PAGE_SIZE);
-    pdpt[0] = pd_frame | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    kernel_pdpt[0] = pd_frame | PAGE_PRESENT | PAGE_WRITABLE;
 
-    /* 512 entries of 2 MiB huge pages = 1 GiB (User accessible for Ring 3 execution) */
     for (size_t i = 0; i < 512; i++) {
-        pd[i] = (i * 0x200000ULL) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_HUGE | PAGE_USER;
+        pd[i] = (i * 0x200000ULL) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_HUGE;
     }
 
     /* Switch CR3 to our new permanent kernel PML4 */
     vmm_switch_address_space(kernel_pml4);
 
-    KLOG_OK("VMM initialized: 4-Level Paging active (Kernel PML4 @ 0x%016lx, 1 GiB Identity Map)",
+    KLOG_OK("VMM initialized: 4-Level Paging active (Kernel PML4 @ 0x%016lx, 1 GiB Ring-0 Identity Map)",
             (uint64_t)kernel_pml4);
 }
-

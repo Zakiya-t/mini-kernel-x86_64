@@ -35,6 +35,10 @@
 #define SYS_MKDIR        29
 #define SYS_SEEK         30
 #define SYS_SHUTDOWN     31
+#define SYS_SBRK         32
+#define SYS_SWITCHLOG    33
+
+#define SWITCHLOG_MAX    128
 
 /* Schedulers */
 #define SCHED_POLICY_RR       0  /* Round Robin */
@@ -114,5 +118,14 @@ typedef struct {
     uint32_t total_sectors;
     uint32_t size_mb;
 } user_disk_info_t;
+
+typedef struct {
+    uint32_t seq;
+    uint32_t from_pid;
+    uint32_t to_pid;
+    uint64_t tick;
+    char     from[32];
+    char     to[32];
+} user_switch_entry_t;
 
 #endif /* _INCLUDE_SYSCALL_NUMS_H */
